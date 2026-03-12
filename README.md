@@ -13,3 +13,5 @@ kubectl exec -it falkordb-cluster-0-0 -n falkordb -- \
   redis-cli -a <password> cluster info
 
 ```
+
+
