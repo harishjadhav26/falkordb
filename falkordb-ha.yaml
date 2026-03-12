@@ -1,0 +1,902 @@
+---
+# ============================================================
+# FalkorDB High Availability - Production Grade K8s Manifests
+# ============================================================
+# Architecture:
+#   - 1 FalkorDB Primary (StatefulSet)
+#   - 2 FalkorDB Replicas (StatefulSet)
+#   - Redis Sentinel x3 for automatic failover
+#   - PodDisruptionBudget for availability guarantees
+#   - HorizontalPodAutoscaler (optional)
+#   - Persistent storage via PVCs
+#   - NetworkPolicy for security
+#   - ConfigMap + Secret for configuration
+# ============================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    environment: production
+
+---
+# ============================================================
+# ConfigMap — FalkorDB + Sentinel configuration
+# ============================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falkordb-config
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: config
+data:
+  redis.conf: |
+    # Memory
+    maxmemory 4gb
+    maxmemory-policy allkeys-lru
+
+    # Persistence
+    appendonly yes
+    appendfsync everysec
+    no-appendfsync-on-rewrite yes
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+
+    # RDB Snapshots
+    save 900 1
+    save 300 10
+    save 60 10000
+
+    # Replication
+    replica-lazy-flush yes
+    lazyfree-lazy-eviction yes
+
+    # Networking
+    tcp-keepalive 300
+    timeout 0
+    tcp-backlog 511
+
+    # Logging
+    loglevel notice
+
+    # FalkorDB Module — loaded via command line (see container args)
+    # loadmodule /usr/lib/falkordb/falkordb.so
+
+  sentinel.conf: |
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    sentinel monitor falkordb-primary falkordb-primary-0.falkordb-primary-headless.falkordb.svc.cluster.local 6379 2
+    sentinel down-after-milliseconds falkordb-primary 5000
+    sentinel failover-timeout falkordb-primary 60000
+    sentinel parallel-syncs falkordb-primary 1
+    sentinel auth-pass falkordb-primary REPLACE_WITH_PASSWORD
+
+---
+# ============================================================
+# Secret — Credentials (replace values with base64-encoded strings)
+# In production use Sealed Secrets / Vault / External Secrets Operator
+# ============================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: falkordb-secret
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: secret
+type: Opaque
+data:
+  # echo -n "your-strong-password" | base64
+  redis-password: cmVwbGFjZV93aXRoX3N0cm9uZ19wYXNzd29yZA==
+  # echo -n "your-sentinel-password" | base64
+  sentinel-password: cmVwbGFjZV93aXRoX3NlbnRpbmVsX3Bhc3N3b3Jk
+
+---
+# ============================================================
+# StorageClass (example for AWS EBS gp3 — adjust for your cloud)
+# Comment out if using an existing StorageClass in your cluster
+# ============================================================
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: falkordb-storage
+  labels:
+    app.kubernetes.io/name: falkordb
+provisioner: ebs.csi.aws.com   # GKE: pd.csi.storage.gke.io | AKS: disk.csi.azure.com
+parameters:
+  type: gp3
+  iops: "3000"
+  throughput: "125"
+  encrypted: "true"
+reclaimPolicy: Retain           # RETAIN data on PVC delete — important for production
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+
+---
+# ============================================================
+# Headless Service — Primary (for StatefulSet DNS + Sentinel)
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-primary-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+
+---
+# ============================================================
+# Service — Primary (client write endpoint)
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-primary
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"  # internal LB; remove for public
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+
+---
+# ============================================================
+# Headless Service — Replicas
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-replica-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+
+---
+# ============================================================
+# Service — Replicas (client read endpoint)
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-replica
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+
+---
+# ============================================================
+# Service — Sentinel
+# ============================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-sentinel
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: sentinel
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: sentinel
+  ports:
+    - name: sentinel
+      port: 26379
+      targetPort: sentinel
+      protocol: TCP
+
+---
+# ============================================================
+# StatefulSet — FalkorDB Primary
+# ============================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-primary
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+    app.kubernetes.io/version: "4.x"
+spec:
+  serviceName: falkordb-primary-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: primary
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: primary
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      # Spread across availability zones
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              cp /config/redis.conf /data/redis.conf
+              echo "requirepass $(REDIS_PASSWORD)" >> /data/redis.conf
+              echo "masterauth $(REDIS_PASSWORD)" >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep PONG
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+            successThreshold: 1
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+
+        # Redis Exporter sidecar for Prometheus metrics
+        - name: redis-exporter
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+              protocol: TCP
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+      volumes:
+        - name: config
+          configMap:
+            name: falkordb-config
+
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: falkordb
+          app.kubernetes.io/component: primary
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ============================================================
+# StatefulSet — FalkorDB Replicas
+# ============================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-replica
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+spec:
+  serviceName: falkordb-replica-headless
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: replica
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: replica
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              app.kubernetes.io/component: replica
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  app.kubernetes.io/component: replica
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              cp /config/redis.conf /data/redis.conf
+              echo "requirepass $(REDIS_PASSWORD)" >> /data/redis.conf
+              echo "masterauth $(REDIS_PASSWORD)" >> /data/redis.conf
+              echo "replicaof falkordb-primary-0.falkordb-primary-headless.falkordb.svc.cluster.local 6379" >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep PONG
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep PONG
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+
+        - name: redis-exporter
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+              protocol: TCP
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+      volumes:
+        - name: config
+          configMap:
+            name: falkordb-config
+
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: falkordb
+          app.kubernetes.io/component: replica
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ============================================================
+# StatefulSet — Redis Sentinel (3 instances for quorum)
+# ============================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-sentinel
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: sentinel
+spec:
+  serviceName: falkordb-sentinel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: sentinel
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: sentinel
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  app.kubernetes.io/component: sentinel
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: sentinel-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              cp /config/sentinel.conf /sentinel-data/sentinel.conf
+              # Inject password into sentinel config
+              sed -i "s/REPLACE_WITH_PASSWORD/$(REDIS_PASSWORD)/g" /sentinel-data/sentinel.conf
+              echo "requirepass $(SENTINEL_PASSWORD)" >> /sentinel-data/sentinel.conf
+              echo "sentinel auth-pass falkordb-primary $(REDIS_PASSWORD)" >> /sentinel-data/sentinel.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: sentinel-password
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: sentinel-data
+              mountPath: /sentinel-data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: sentinel
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-sentinel
+            - /sentinel-data/sentinel.conf
+          ports:
+            - name: sentinel
+              containerPort: 26379
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          livenessProbe:
+            exec:
+              command:
+                - redis-cli
+                - -p
+                - "26379"
+                - ping
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                - -p
+                - "26379"
+                - ping
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: sentinel-data
+              mountPath: /sentinel-data
+          securityContext:
+            allowPrivilegeEscalation: false
+
+      volumes:
+        - name: config
+          configMap:
+            name: falkordb-config
+        - name: sentinel-data
+          emptyDir: {}
+
+---
+# ============================================================
+# ServiceAccount
+# ============================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: falkordb-sa
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+automountServiceAccountToken: false
+
+---
+# ============================================================
+# PodDisruptionBudget — Primary
+# ============================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-primary-pdb
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: primary
+spec:
+  maxUnavailable: 0   # Never evict the primary voluntarily
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: primary
+
+---
+# ============================================================
+# PodDisruptionBudget — Replica
+# ============================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-replica-pdb
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: replica
+spec:
+  minAvailable: 1     # At least 1 replica always available
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: replica
+
+---
+# ============================================================
+# PodDisruptionBudget — Sentinel
+# ============================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-sentinel-pdb
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: sentinel
+spec:
+  minAvailable: 2     # Quorum requires at least 2 of 3 sentinels
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      app.kubernetes.io/component: sentinel
+
+---
+# ============================================================
+# NetworkPolicy — Restrict traffic to FalkorDB pods
+# ============================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: falkordb-network-policy
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow intra-cluster FalkorDB pods to talk to each other
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+      ports:
+        - port: 6379
+          protocol: TCP
+        - port: 26379
+          protocol: TCP
+    # Allow application pods from specific namespaces
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              falkordb-access: "true"
+      ports:
+        - port: 6379
+          protocol: TCP
+        - port: 26379
+          protocol: TCP
+    # Allow Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 9121
+          protocol: TCP
+  egress:
+    # Allow FalkorDB pods to talk to each other
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+      ports:
+        - port: 6379
+          protocol: TCP
+        - port: 26379
+          protocol: TCP
+    # Allow DNS resolution
+    - to: []
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
+---
+# ============================================================
+# ServiceMonitor — Prometheus Operator (optional)
+# Requires prometheus-operator CRD in cluster
+# ============================================================
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: falkordb-metrics
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    release: prometheus    # Match your Prometheus Operator release label
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+  namespaceSelector:
+    matchNames:
+      - falkordb
+  endpoints:
+    - port: metrics
+      interval: 15s
+      path: /metrics
+
+---
+# ============================================================
+# NOTES / POST-INSTALL CHECKLIST
+# ============================================================
+# 1. Replace the base64-encoded passwords in the Secret above.
+#    Use: echo -n "your-password" | base64
+#    For production, use External Secrets Operator or Vault Agent.
+#
+# 2. Adjust the StorageClass provisioner to match your cloud:
+#    AWS EBS:   ebs.csi.aws.com
+#    GKE PD:    pd.csi.storage.gke.io
+#    AKS Disk:  disk.csi.azure.com
+#    On-prem:   Your own provisioner (e.g., rook-ceph, longhorn)
+#
+# 3. Verify the FalkorDB image tag.
+#    Replace `falkordb/falkordb:latest` with a pinned version
+#    e.g., falkordb/falkordb:4.2.0
+#
+# 4. To apply:
+#    kubectl apply -f falkordb-ha.yaml
+#
+# 5. Verify sentinel is tracking primary:
+#    kubectl exec -it falkordb-sentinel-0 -n falkordb -- \
+#      redis-cli -p 26379 sentinel masters
+#
+# 6. To connect from your app, use the Sentinel service:
+#    Host: falkordb-sentinel.falkordb.svc.cluster.local
+#    Port: 26379
+#    Master name: falkordb-primary
+# ============================================================

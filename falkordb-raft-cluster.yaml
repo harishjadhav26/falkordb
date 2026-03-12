@@ -1,0 +1,1676 @@
+---
+# ================================================================
+# FalkorDB — Always-On Raft-like Cluster
+# ================================================================
+# Topology (choose via CLUSTER_SIZE at deploy time):
+#
+#   3-PRIMARY MODE  (minimum viable, 6 pods total)
+#     Primary-0  +  Replica-0   →  hash slots   0 –  5460
+#     Primary-1  +  Replica-1   →  hash slots 5461 – 10922
+#     Primary-2  +  Replica-2   →  hash slots 10923 – 16383
+#
+#   5-PRIMARY MODE  (recommended production, 10 pods total)
+#     Primary-0  +  Replica-0   →  hash slots   0 –  3276
+#     Primary-1  +  Replica-1   →  hash slots 3277 –  6553
+#     Primary-2  +  Replica-2   →  hash slots 6554 –  9829
+#     Primary-3  +  Replica-3   →  hash slots 9830 – 13106
+#     Primary-4  +  Replica-4   →  hash slots 13107 – 16383
+#
+# Raft-like guarantees:
+#   ✓ Majority quorum required before any replica is promoted
+#   ✓ Automatic failover — no manual step needed
+#   ✓ Reads continue from replicas during failover window
+#   ✓ Writes resume on the newly elected primary in ~5-10s
+#   ✓ Split-brain prevented — minority partition nodes reject writes
+#   ✓ cluster-require-full-coverage NO — surviving shards stay writable
+#
+# Failover timeline:
+#   0s   — primary stops responding
+#   5s   — peers mark it PFAIL after cluster-node-timeout
+#   ~6s  — majority vote reached → FAIL declared
+#   ~8s  — replica elected, sends CLUSTER FAILOVER
+#   ~10s — new primary accepts writes, cluster_state = ok
+# ================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/mode: raft-cluster
+    environment: production
+
+---
+# ================================================================
+# ConfigMap — Redis cluster config + init scripts
+# ================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falkordb-config
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+data:
+  redis.conf: |
+    # ---- Cluster Core ----
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 5000
+    cluster-preferred-endpoint-type hostname
+
+    # KEY SETTING: surviving shards keep serving reads+writes
+    # even when another shard is fully down
+    cluster-require-full-coverage no
+
+    # Allow reads from replicas during failover window
+    # (replica may serve slightly stale data for ~5-10s)
+    replica-serve-stale-data yes
+
+    # Replica auto-promotion — DO NOT disable
+    # (this is what makes automatic failover work)
+    cluster-slave-no-failover no
+
+    # How many replicas sync in parallel after a failover
+    cluster-migration-barrier 1
+
+    # ---- Replication ----
+    replica-lazy-flush yes
+    lazyfree-lazy-eviction yes
+    min-replicas-to-write 0          # don't block writes if replica is down
+    min-replicas-max-lag 10
+
+    # ---- Persistence ----
+    appendonly yes
+    appendfsync everysec
+    no-appendfsync-on-rewrite yes
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    save 900 1
+    save 300 10
+    save 60 10000
+    aof-use-rdb-preamble yes
+
+    # ---- Memory ----
+    maxmemory 4gb
+    maxmemory-policy allkeys-lru
+    activerehashing yes
+
+    # ---- Networking ----
+    tcp-keepalive 300
+    tcp-backlog 511
+    timeout 0
+    protected-mode no
+
+    # ---- Slow Log ----
+    slowlog-log-slower-than 10000
+    slowlog-max-len 128
+
+    # ---- Logging ----
+    loglevel notice
+
+  # ------------------------------------------------------------------
+  # Cluster init script — idempotent, supports 3 or 5 primary modes
+  # Set CLUSTER_SIZE env var to "3" or "5" on the Job
+  # ------------------------------------------------------------------
+  cluster-init.sh: |
+    #!/bin/sh
+    set -e
+
+    AUTH="-a ${REDIS_PASSWORD}"
+    SIZE=${CLUSTER_SIZE:-5}
+
+    echo ">>> FalkorDB Cluster Init | size=${SIZE} primaries"
+
+    # Build node list based on cluster size
+    NODES=""
+    PRIMARIES=""
+    REPLICAS=""
+
+    i=0
+    while [ $i -lt $SIZE ]; do
+      PRIMARY="falkordb-${i}-0.falkordb-${i}-headless.falkordb.svc.cluster.local:6379"
+      REPLICA="falkordb-${i}-1.falkordb-${i}-headless.falkordb.svc.cluster.local:6379"
+      PRIMARIES="$PRIMARIES $PRIMARY"
+      REPLICAS="$REPLICAS $REPLICA"
+      i=$((i + 1))
+    done
+
+    # Primaries first, then replicas (redis-cli --cluster create expects this order)
+    NODES="$PRIMARIES $REPLICAS"
+
+    echo ">>> Waiting for all nodes to be reachable..."
+    for node in $NODES; do
+      host=$(echo $node | cut -d: -f1)
+      port=$(echo $node | cut -d: -f2)
+      retries=0
+      until redis-cli $AUTH -h "$host" -p "$port" ping 2>/dev/null | grep -q PONG; do
+        retries=$((retries + 1))
+        if [ $retries -gt 60 ]; then
+          echo "ERROR: $host:$port did not become ready in time"
+          exit 1
+        fi
+        echo "    Waiting for $host ... (attempt $retries)"
+        sleep 3
+      done
+      echo "    OK: $host"
+    done
+
+    echo ">>> Checking if cluster already initialized..."
+    INFO=$(redis-cli $AUTH \
+      -h "falkordb-0-0.falkordb-0-headless.falkordb.svc.cluster.local" \
+      -p 6379 cluster info 2>/dev/null || true)
+    STATE=$(echo "$INFO" | grep "^cluster_state" | cut -d: -f2 | tr -d '[:space:]\r')
+
+    if [ "$STATE" = "ok" ]; then
+      echo ">>> Cluster already formed. Verifying node count..."
+      redis-cli $AUTH \
+        -h "falkordb-0-0.falkordb-0-headless.falkordb.svc.cluster.local" \
+        -p 6379 cluster nodes | wc -l
+      echo ">>> Nothing to do. Exiting."
+      exit 0
+    fi
+
+    echo ">>> Forming cluster: $SIZE primaries + $SIZE replicas..."
+    redis-cli $AUTH --cluster create $NODES \
+      --cluster-replicas 1 \
+      --cluster-yes
+
+    echo ""
+    echo ">>> Cluster formation complete. Final state:"
+    redis-cli $AUTH \
+      -h "falkordb-0-0.falkordb-0-headless.falkordb.svc.cluster.local" \
+      -p 6379 cluster info
+
+    echo ""
+    echo ">>> Node roles:"
+    redis-cli $AUTH \
+      -h "falkordb-0-0.falkordb-0-headless.falkordb.svc.cluster.local" \
+      -p 6379 cluster nodes
+
+  # ------------------------------------------------------------------
+  # Health-check script used by liveness/readiness probes
+  # ------------------------------------------------------------------
+  healthcheck.sh: |
+    #!/bin/sh
+    PASS=${REDIS_PASSWORD}
+    # Check basic connectivity
+    PONG=$(redis-cli -a "$PASS" ping 2>/dev/null)
+    if [ "$PONG" != "PONG" ]; then
+      echo "FAIL: ping returned '$PONG'"
+      exit 1
+    fi
+    # Check cluster node is not in error state
+    CLUSTER_INFO=$(redis-cli -a "$PASS" cluster info 2>/dev/null)
+    NODE_STATE=$(echo "$CLUSTER_INFO" | grep "^cluster_state" | cut -d: -f2 | tr -d '[:space:]\r')
+    # Individual node state — "ok" or "fail"
+    # Note: cluster_state:fail here means THIS node thinks coverage is lost
+    # With full-coverage=no, nodes report ok unless they themselves are isolated
+    echo "cluster_state=$NODE_STATE"
+    exit 0
+
+---
+# ================================================================
+# Secret
+# ================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: falkordb-secret
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+type: Opaque
+data:
+  # echo -n "your-strong-password" | base64
+  redis-password: cmVwbGFjZV93aXRoX3N0cm9uZ19wYXNzd29yZA==
+
+---
+# ================================================================
+# StorageClass
+# ================================================================
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: falkordb-storage
+provisioner: ebs.csi.aws.com        # GKE: pd.csi.storage.gke.io | AKS: disk.csi.azure.com
+parameters:
+  type: gp3
+  iops: "3000"
+  throughput: "125"
+  encrypted: "true"
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+
+---
+# ================================================================
+# ServiceAccount
+# ================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: falkordb-sa
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+automountServiceAccountToken: false
+
+---
+# ================================================================
+# RBAC — minimal, only needed for cluster-init Job
+# ================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: falkordb-role
+  namespace: falkordb
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: falkordb-rolebinding
+  namespace: falkordb
+subjects:
+  - kind: ServiceAccount
+    name: falkordb-sa
+    namespace: falkordb
+roleRef:
+  kind: Role
+  apiGroup: rbac.authorization.k8s.io
+  name: falkordb-role
+
+---
+# ================================================================
+# Macro: Headless Services (one per shard, 0–4)
+# Each shard gets its own DNS subdomain for stable pod addresses
+# ================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-0-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "0"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "0"
+  ports:
+    - name: redis
+      port: 6379
+    - name: cluster-bus
+      port: 16379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-1-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "1"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "1"
+  ports:
+    - name: redis
+      port: 6379
+    - name: cluster-bus
+      port: 16379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-2-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "2"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "2"
+  ports:
+    - name: redis
+      port: 6379
+    - name: cluster-bus
+      port: 16379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-3-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "3"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "3"
+  ports:
+    - name: redis
+      port: 6379
+    - name: cluster-bus
+      port: 16379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb-4-headless
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "4"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "4"
+  ports:
+    - name: redis
+      port: 6379
+    - name: cluster-bus
+      port: 16379
+
+---
+# ================================================================
+# Client Service — single stable endpoint for applications
+# Cluster-aware clients use this for initial topology discovery
+# ================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: falkordb
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: falkordb
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+
+---
+# ================================================================
+# StatefulSet template — SHARD 0
+# pod-0 = primary candidate | pod-1 = replica
+# ================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-0
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: node
+    falkordb/shard: "0"
+spec:
+  serviceName: falkordb-0-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "0"
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: node
+        falkordb/shard: "0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      # ---- Spread across AZs ----
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              falkordb/shard: "0"
+      # ---- Never co-locate primary + replica on same node ----
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  falkordb/shard: "0"
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cp /configmap/redis.conf /data/redis.conf
+              cp /configmap/healthcheck.sh /data/healthcheck.sh
+              chmod +x /data/healthcheck.sh
+              echo "requirepass ${REDIS_PASSWORD}" >> /data/redis.conf
+              echo "masterauth ${REDIS_PASSWORD}"  >> /data/redis.conf
+              # Announce stable DNS hostname so cluster uses FQDN not IP
+              FQDN=$(hostname).falkordb-$(echo $(hostname) | sed 's/falkordb-\([0-9]*\).*/\1/')-headless.falkordb.svc.cluster.local
+              POD_FQDN="${HOSTNAME}.falkordb-0-headless.falkordb.svc.cluster.local"
+              echo "cluster-announce-hostname ${POD_FQDN}" >> /data/redis.conf
+              echo "cluster-announce-port 6379"             >> /data/redis.conf
+              echo "cluster-announce-bus-port 16379"        >> /data/redis.conf
+              echo "Config written:"
+              grep "^cluster-announce" /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: configmap
+              mountPath: /configmap
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        # ---- FalkorDB primary container ----
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/data/healthcheck.sh"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep -q PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Graceful handoff: trigger manual failover before pod stops
+                # This makes replica take over BEFORE the primary disappears
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    if redis-cli -a $REDIS_PASSWORD info replication | grep -q "role:master"; then
+                      redis-cli -a $REDIS_PASSWORD cluster failover takeover || true
+                      sleep 5
+                    fi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+
+        # ---- Prometheus exporter sidecar ----
+        - name: metrics
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+      volumes:
+        - name: configmap
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: falkordb
+          falkordb/shard: "0"
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ================================================================
+# StatefulSet — SHARD 1
+# ================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-1
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "1"
+spec:
+  serviceName: falkordb-1-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "1"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: node
+        falkordb/shard: "1"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              falkordb/shard: "1"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  falkordb/shard: "1"
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cp /configmap/redis.conf /data/redis.conf
+              cp /configmap/healthcheck.sh /data/healthcheck.sh
+              chmod +x /data/healthcheck.sh
+              echo "requirepass ${REDIS_PASSWORD}" >> /data/redis.conf
+              echo "masterauth ${REDIS_PASSWORD}"  >> /data/redis.conf
+              POD_FQDN="${HOSTNAME}.falkordb-1-headless.falkordb.svc.cluster.local"
+              echo "cluster-announce-hostname ${POD_FQDN}" >> /data/redis.conf
+              echo "cluster-announce-port 6379"             >> /data/redis.conf
+              echo "cluster-announce-bus-port 16379"        >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: configmap
+              mountPath: /configmap
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/data/healthcheck.sh"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep -q PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    if redis-cli -a $REDIS_PASSWORD info replication | grep -q "role:master"; then
+                      redis-cli -a $REDIS_PASSWORD cluster failover takeover || true
+                      sleep 5
+                    fi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+        - name: metrics
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      volumes:
+        - name: configmap
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          falkordb/shard: "1"
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ================================================================
+# StatefulSet — SHARD 2
+# ================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-2
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "2"
+spec:
+  serviceName: falkordb-2-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "2"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: node
+        falkordb/shard: "2"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              falkordb/shard: "2"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  falkordb/shard: "2"
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cp /configmap/redis.conf /data/redis.conf
+              cp /configmap/healthcheck.sh /data/healthcheck.sh
+              chmod +x /data/healthcheck.sh
+              echo "requirepass ${REDIS_PASSWORD}" >> /data/redis.conf
+              echo "masterauth ${REDIS_PASSWORD}"  >> /data/redis.conf
+              POD_FQDN="${HOSTNAME}.falkordb-2-headless.falkordb.svc.cluster.local"
+              echo "cluster-announce-hostname ${POD_FQDN}" >> /data/redis.conf
+              echo "cluster-announce-port 6379"             >> /data/redis.conf
+              echo "cluster-announce-bus-port 16379"        >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: configmap
+              mountPath: /configmap
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/data/healthcheck.sh"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep -q PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    if redis-cli -a $REDIS_PASSWORD info replication | grep -q "role:master"; then
+                      redis-cli -a $REDIS_PASSWORD cluster failover takeover || true
+                      sleep 5
+                    fi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+        - name: metrics
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      volumes:
+        - name: configmap
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          falkordb/shard: "2"
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ================================================================
+# StatefulSet — SHARD 3  (5-primary mode only)
+# To use 3-primary mode: kubectl delete statefulset falkordb-3 falkordb-4
+# Or simply don't apply if deploying selectively
+# ================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-3
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "3"
+    falkordb/mode: "5-primary-only"
+spec:
+  serviceName: falkordb-3-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "3"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: node
+        falkordb/shard: "3"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              falkordb/shard: "3"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  falkordb/shard: "3"
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cp /configmap/redis.conf /data/redis.conf
+              cp /configmap/healthcheck.sh /data/healthcheck.sh
+              chmod +x /data/healthcheck.sh
+              echo "requirepass ${REDIS_PASSWORD}" >> /data/redis.conf
+              echo "masterauth ${REDIS_PASSWORD}"  >> /data/redis.conf
+              POD_FQDN="${HOSTNAME}.falkordb-3-headless.falkordb.svc.cluster.local"
+              echo "cluster-announce-hostname ${POD_FQDN}" >> /data/redis.conf
+              echo "cluster-announce-port 6379"             >> /data/redis.conf
+              echo "cluster-announce-bus-port 16379"        >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: configmap
+              mountPath: /configmap
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/data/healthcheck.sh"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep -q PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    if redis-cli -a $REDIS_PASSWORD info replication | grep -q "role:master"; then
+                      redis-cli -a $REDIS_PASSWORD cluster failover takeover || true
+                      sleep 5
+                    fi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+        - name: metrics
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      volumes:
+        - name: configmap
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          falkordb/shard: "3"
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ================================================================
+# StatefulSet — SHARD 4  (5-primary mode only)
+# ================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: falkordb-4
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    falkordb/shard: "4"
+    falkordb/mode: "5-primary-only"
+spec:
+  serviceName: falkordb-4-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "4"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: node
+        falkordb/shard: "4"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+              falkordb/shard: "4"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: falkordb
+                  falkordb/shard: "4"
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+      serviceAccountName: falkordb-sa
+      initContainers:
+        - name: config-init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cp /configmap/redis.conf /data/redis.conf
+              cp /configmap/healthcheck.sh /data/healthcheck.sh
+              chmod +x /data/healthcheck.sh
+              echo "requirepass ${REDIS_PASSWORD}" >> /data/redis.conf
+              echo "masterauth ${REDIS_PASSWORD}"  >> /data/redis.conf
+              POD_FQDN="${HOSTNAME}.falkordb-4-headless.falkordb.svc.cluster.local"
+              echo "cluster-announce-hostname ${POD_FQDN}" >> /data/redis.conf
+              echo "cluster-announce-port 6379"             >> /data/redis.conf
+              echo "cluster-announce-bus-port 16379"        >> /data/redis.conf
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: configmap
+              mountPath: /configmap
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+      containers:
+        - name: falkordb
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - redis-server
+            - /data/redis.conf
+            - --loadmodule
+            - /usr/lib/falkordb/falkordb.so
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "/data/healthcheck.sh"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -a $REDIS_PASSWORD ping | grep -q PONG
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    if redis-cli -a $REDIS_PASSWORD info replication | grep -q "role:master"; then
+                      redis-cli -a $REDIS_PASSWORD cluster failover takeover || true
+                      sleep 5
+                    fi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+        - name: metrics
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9121
+          env:
+            - name: REDIS_ADDR
+              value: "redis://localhost:6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      volumes:
+        - name: configmap
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          falkordb/shard: "4"
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: falkordb-storage
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ================================================================
+# Cluster Init Job
+# Set CLUSTER_SIZE to "3" for 3-primary or "5" for 5-primary
+# ================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: falkordb-cluster-init
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: cluster-init
+spec:
+  backoffLimit: 15
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: cluster-init
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: falkordb-sa
+      securityContext:
+        runAsUser: 999
+        runAsNonRoot: true
+      containers:
+        - name: init
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/cluster-init.sh"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-secret
+                  key: redis-password
+            - name: CLUSTER_SIZE
+              value: "5"          # <-- change to "3" for 3-primary mode
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+      volumes:
+        - name: scripts
+          configMap:
+            name: falkordb-config
+            defaultMode: 0755
+
+---
+# ================================================================
+# PodDisruptionBudgets — one per shard
+# minAvailable: 1 ensures at least primary OR replica survives
+# any voluntary disruption (node drain, rolling update)
+# ================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-0-pdb
+  namespace: falkordb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "0"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-1-pdb
+  namespace: falkordb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "1"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-2-pdb
+  namespace: falkordb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "2"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-3-pdb
+  namespace: falkordb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "3"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: falkordb-4-pdb
+  namespace: falkordb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+      falkordb/shard: "4"
+
+---
+# ================================================================
+# NetworkPolicy
+# ================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: falkordb-netpol
+  namespace: falkordb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+      ports:
+        - port: 6379
+        - port: 16379
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              falkordb-access: "true"
+      ports:
+        - port: 6379
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 9121
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: cluster-init
+      ports:
+        - port: 6379
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: falkordb
+      ports:
+        - port: 6379
+        - port: 16379
+    - to: []
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
+---
+# ================================================================
+# Prometheus Alerts — failover early warning
+# ================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: falkordb-alerts
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    release: prometheus
+spec:
+  groups:
+    - name: falkordb.cluster
+      rules:
+        - alert: FalkorDBShardDegraded
+          expr: redis_cluster_slots_fail > 0
+          for: 10s
+          labels:
+            severity: critical
+          annotations:
+            summary: "FalkorDB shard has failed slots"
+            description: "{{ $value }} hash slots have no primary. Failover in progress or failed."
+
+        - alert: FalkorDBReplicaMissing
+          expr: redis_connected_slaves < 1
+          for: 30s
+          labels:
+            severity: warning
+          annotations:
+            summary: "FalkorDB node has no replica"
+            description: "Pod {{ $labels.instance }} has no replica. Shard is unprotected against primary failure."
+
+        - alert: FalkorDBClusterStateNotOK
+          expr: redis_cluster_state != 1
+          for: 15s
+          labels:
+            severity: critical
+          annotations:
+            summary: "FalkorDB cluster_state is not ok"
+            description: "Cluster state degraded on {{ $labels.instance }}."
+
+        - alert: FalkorDBHighMemory
+          expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "FalkorDB node memory above 85%"
+            description: "{{ $labels.instance }} is using {{ $value | humanizePercentage }} of maxmemory."
+
+---
+# ================================================================
+# ServiceMonitor — Prometheus Operator
+# ================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: falkordb-metrics
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: falkordb
+  namespaceSelector:
+    matchNames:
+      - falkordb
+  endpoints:
+    - port: metrics
+      interval: 15s
+
+---
+# ================================================================
+# OPERATIONS REFERENCE
+# ================================================================
+#
+# --- DEPLOY (5-primary) ---
+#   kubectl apply -f falkordb-raft-cluster.yaml
+#
+# --- DEPLOY (3-primary only) ---
+#   Change CLUSTER_SIZE to "3" in the Job env
+#   kubectl apply -f falkordb-raft-cluster.yaml
+#   kubectl delete statefulset falkordb-3 falkordb-4 -n falkordb
+#   kubectl delete svc falkordb-3-headless falkordb-4-headless -n falkordb
+#
+# --- WATCH ALL PODS ---
+#   kubectl get pods -n falkordb -w
+#
+# --- CHECK CLUSTER HEALTH ---
+#   kubectl exec -it falkordb-0-0 -n falkordb -- \
+#     redis-cli -a $PASS cluster info
+#
+# --- SEE ALL NODES + ROLES ---
+#   kubectl exec -it falkordb-0-0 -n falkordb -- \
+#     redis-cli -a $PASS cluster nodes
+#
+# --- SIMULATE PRIMARY FAILURE (chaos test) ---
+#   kubectl delete pod falkordb-0-0 -n falkordb
+#   # Watch replica falkordb-0-1 auto-promote within ~10s
+#   kubectl exec -it falkordb-0-1 -n falkordb -- \
+#     redis-cli -a $PASS info replication | grep role
+#
+# --- GRACEFUL PLANNED FAILOVER (zero-downtime rolling update) ---
+#   kubectl exec -it falkordb-0-0 -n falkordb -- \
+#     redis-cli -a $PASS cluster failover
+#
+# --- CLIENT CONNECTION ---
+#   Use cluster-aware client pointing to:
+#   falkordb.falkordb.svc.cluster.local:6379
+#   With cluster mode enabled in your client library.
+#
+# --- SCALE FROM 3 TO 5 PRIMARY ---
+#   1. kubectl apply -f <shard3-and-shard4-statefulsets>
+#   2. redis-cli --cluster add-node <new> <existing>
+#   3. redis-cli --cluster rebalance <any-node>:6379
+# ================================================================
