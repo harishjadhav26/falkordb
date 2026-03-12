@@ -1,0 +1,1135 @@
+---
+# ================================================================
+# FalkorDB — Complete Backup Solution
+# ================================================================
+#
+# Strategies included:
+#   1. CronJob — RDB snapshot from REPLICA → upload to S3/GCS/Azure
+#   2. CronJob — AOF backup from REPLICA → upload to object storage
+#   3. CronJob — Full backup verification (restore test)
+#   4. Job     — Manual on-demand backup trigger
+#   5. PVC VolumeSnapshot — K8s native disk snapshot (CSI)
+#
+# Backup schedule (default):
+#   RDB snapshot    : every 6 hours
+#   AOF backup      : every 1 hour
+#   Restore test    : every 24 hours
+#   Retention       : 7 days (configurable)
+#
+# Backup target: replica pod (zero impact on primary write throughput)
+#
+# Object storage: AWS S3 (change env vars for GCS/Azure — see notes)
+# ================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+
+---
+# ================================================================
+# ConfigMap — backup scripts
+# ================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falkordb-backup-scripts
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+data:
+  # ----------------------------------------------------------------
+  # RDB backup script
+  # Triggers BGSAVE on replica, waits for completion, uploads to S3
+  # ----------------------------------------------------------------
+  rdb-backup.sh: |
+    #!/bin/sh
+    set -e
+
+    TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+    BACKUP_NAME="falkordb-rdb-${TIMESTAMP}.rdb"
+    BACKUP_PATH="/backup/${BACKUP_NAME}"
+    RETENTION_DAYS=${RETENTION_DAYS:-7}
+
+    echo "================================================================"
+    echo "FalkorDB RDB Backup — ${TIMESTAMP}"
+    echo "Target replica: ${FALKORDB_HOST}:${FALKORDB_PORT}"
+    echo "Destination:    s3://${S3_BUCKET}/${S3_PREFIX}/${BACKUP_NAME}"
+    echo "================================================================"
+
+    # Step 1: Verify replica is connected to primary
+    echo ">>> Checking replication status..."
+    REPL_STATUS=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+      -a "${REDIS_PASSWORD}" info replication 2>/dev/null)
+
+    ROLE=$(echo "$REPL_STATUS" | grep "^role:" | cut -d: -f2 | tr -d '\r\n ')
+    LINK=$(echo "$REPL_STATUS" | grep "^master_link_status:" | cut -d: -f2 | tr -d '\r\n ')
+    LAG=$(echo "$REPL_STATUS"  | grep "^master_last_io_seconds_ago:" | cut -d: -f2 | tr -d '\r\n ')
+
+    echo "    role=${ROLE} | link=${LINK} | lag=${LAG}s"
+
+    if [ "$LINK" != "up" ] && [ "$ROLE" = "slave" ]; then
+      echo "WARNING: Replica replication link is not 'up'. Backup may be stale."
+      echo "         Proceeding anyway — check lag after backup."
+    fi
+
+    # Step 2: Trigger background save
+    echo ">>> Triggering BGSAVE on ${ROLE}..."
+    redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+      -a "${REDIS_PASSWORD}" BGSAVE
+
+    # Step 3: Wait for BGSAVE to complete
+    echo ">>> Waiting for BGSAVE to complete..."
+    MAX_WAIT=300
+    WAITED=0
+    while true; do
+      BGSAVE_STATUS=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+        -a "${REDIS_PASSWORD}" LASTSAVE 2>/dev/null)
+      IN_PROGRESS=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+        -a "${REDIS_PASSWORD}" info persistence \
+        | grep "^rdb_bgsave_in_progress:" | cut -d: -f2 | tr -d '\r\n ')
+
+      if [ "$IN_PROGRESS" = "0" ]; then
+        echo "    BGSAVE complete. Last save: $(date -d @${BGSAVE_STATUS} 2>/dev/null || echo ${BGSAVE_STATUS})"
+        break
+      fi
+
+      WAITED=$((WAITED + 5))
+      if [ $WAITED -ge $MAX_WAIT ]; then
+        echo "ERROR: BGSAVE did not complete within ${MAX_WAIT}s"
+        exit 1
+      fi
+      echo "    Still in progress... (${WAITED}s elapsed)"
+      sleep 5
+    done
+
+    # Step 4: Copy RDB file from pod volume to backup staging
+    echo ">>> Copying RDB file..."
+    RDB_DIR=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+      -a "${REDIS_PASSWORD}" config get dir 2>/dev/null | tail -1)
+    RDB_FILE=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+      -a "${REDIS_PASSWORD}" config get dbfilename 2>/dev/null | tail -1)
+
+    echo "    RDB source: ${RDB_DIR}/${RDB_FILE}"
+
+    # The backup container mounts the replica's PVC read-only
+    cp "/replica-data/${RDB_FILE}" "${BACKUP_PATH}"
+
+    BACKUP_SIZE=$(du -sh "${BACKUP_PATH}" | cut -f1)
+    echo "    Backup size: ${BACKUP_SIZE}"
+
+    # Step 5: Upload to S3
+    echo ">>> Uploading to S3..."
+    aws s3 cp "${BACKUP_PATH}" \
+      "s3://${S3_BUCKET}/${S3_PREFIX}/${BACKUP_NAME}" \
+      --storage-class STANDARD_IA \
+      --metadata "timestamp=${TIMESTAMP},host=${FALKORDB_HOST},role=${ROLE},lag=${LAG}"
+
+    echo "    Upload complete."
+
+    # Step 6: Verify upload
+    echo ">>> Verifying upload..."
+    aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/${BACKUP_NAME}"
+
+    # Step 7: Clean up old backups (retention policy)
+    echo ">>> Applying retention policy (${RETENTION_DAYS} days)..."
+    CUTOFF_DATE=$(date -d "${RETENTION_DAYS} days ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null \
+      || date -v-${RETENTION_DAYS}d +%Y-%m-%dT%H:%M:%S)
+
+    aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/" \
+      | grep "falkordb-rdb-" \
+      | while read -r line; do
+          FILE_DATE=$(echo "$line" | awk '{print $1"T"$2}')
+          FILE_NAME=$(echo "$line" | awk '{print $4}')
+          if [ "$FILE_DATE" \< "$CUTOFF_DATE" ]; then
+            echo "    Deleting old backup: ${FILE_NAME} (${FILE_DATE})"
+            aws s3 rm "s3://${S3_BUCKET}/${S3_PREFIX}/${FILE_NAME}"
+          fi
+        done
+
+    # Step 8: Write backup metadata
+    cat > /backup/last-backup-meta.json <<EOF
+    {
+      "timestamp": "${TIMESTAMP}",
+      "backup_type": "rdb",
+      "source_host": "${FALKORDB_HOST}",
+      "source_role": "${ROLE}",
+      "replication_lag_seconds": "${LAG}",
+      "backup_file": "${BACKUP_NAME}",
+      "s3_path": "s3://${S3_BUCKET}/${S3_PREFIX}/${BACKUP_NAME}",
+      "size": "${BACKUP_SIZE}",
+      "status": "success"
+    }
+    EOF
+
+    echo "================================================================"
+    echo "Backup COMPLETE: s3://${S3_BUCKET}/${S3_PREFIX}/${BACKUP_NAME}"
+    echo "================================================================"
+
+  # ----------------------------------------------------------------
+  # AOF backup script
+  # Rewrites AOF on replica, compresses, uploads to S3
+  # ----------------------------------------------------------------
+  aof-backup.sh: |
+    #!/bin/sh
+    set -e
+
+    TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+    BACKUP_NAME="falkordb-aof-${TIMESTAMP}.aof.gz"
+    BACKUP_PATH="/backup/${BACKUP_NAME}"
+
+    echo "================================================================"
+    echo "FalkorDB AOF Backup — ${TIMESTAMP}"
+    echo "================================================================"
+
+    # Trigger AOF rewrite to compact the file before backup
+    echo ">>> Triggering BGREWRITEAOF..."
+    redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+      -a "${REDIS_PASSWORD}" BGREWRITEAOF
+
+    # Wait for AOF rewrite to complete
+    echo ">>> Waiting for BGREWRITEAOF to complete..."
+    MAX_WAIT=180
+    WAITED=0
+    while true; do
+      IN_PROGRESS=$(redis-cli -h "${FALKORDB_HOST}" -p "${FALKORDB_PORT}" \
+        -a "${REDIS_PASSWORD}" info persistence \
+        | grep "^aof_rewrite_in_progress:" | cut -d: -f2 | tr -d '\r\n ')
+
+      if [ "$IN_PROGRESS" = "0" ]; then
+        echo "    BGREWRITEAOF complete."
+        break
+      fi
+
+      WAITED=$((WAITED + 3))
+      if [ $WAITED -ge $MAX_WAIT ]; then
+        echo "WARNING: BGREWRITEAOF did not complete in ${MAX_WAIT}s, backing up current AOF"
+        break
+      fi
+      sleep 3
+    done
+
+    # Compress and copy AOF file
+    echo ">>> Compressing AOF file..."
+    gzip -c /replica-data/appendonly.aof > "${BACKUP_PATH}"
+
+    BACKUP_SIZE=$(du -sh "${BACKUP_PATH}" | cut -f1)
+    echo "    Compressed size: ${BACKUP_SIZE}"
+
+    # Upload
+    echo ">>> Uploading AOF backup to S3..."
+    aws s3 cp "${BACKUP_PATH}" \
+      "s3://${S3_BUCKET}/${S3_PREFIX}/aof/${BACKUP_NAME}" \
+      --storage-class STANDARD_IA
+
+    # Retain only last 48 AOF backups (48 hours at hourly schedule)
+    KEEP=48
+    EXISTING=$(aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/aof/" \
+      | grep "falkordb-aof-" | sort | wc -l)
+    if [ "$EXISTING" -gt "$KEEP" ]; then
+      DELETE_COUNT=$((EXISTING - KEEP))
+      echo ">>> Pruning ${DELETE_COUNT} old AOF backup(s)..."
+      aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/aof/" \
+        | grep "falkordb-aof-" | sort | head -n "$DELETE_COUNT" \
+        | awk '{print $4}' \
+        | while read -r fname; do
+            aws s3 rm "s3://${S3_BUCKET}/${S3_PREFIX}/aof/${fname}"
+          done
+    fi
+
+    echo "================================================================"
+    echo "AOF Backup COMPLETE: s3://${S3_BUCKET}/${S3_PREFIX}/aof/${BACKUP_NAME}"
+    echo "================================================================"
+
+  # ----------------------------------------------------------------
+  # Restore test script — downloads latest backup, restores to
+  # a temporary redis instance, runs GRAPH.QUERY to verify data
+  # ----------------------------------------------------------------
+  restore-test.sh: |
+    #!/bin/sh
+    set -e
+
+    echo "================================================================"
+    echo "FalkorDB Restore Verification Test — $(date)"
+    echo "================================================================"
+
+    # Step 1: Find latest RDB backup
+    echo ">>> Finding latest backup in S3..."
+    LATEST=$(aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/" \
+      | grep "falkordb-rdb-" | sort | tail -1 | awk '{print $4}')
+
+    if [ -z "$LATEST" ]; then
+      echo "ERROR: No backup found in s3://${S3_BUCKET}/${S3_PREFIX}/"
+      exit 1
+    fi
+
+    echo "    Latest backup: ${LATEST}"
+
+    # Step 2: Download
+    echo ">>> Downloading backup..."
+    aws s3 cp "s3://${S3_BUCKET}/${S3_PREFIX}/${LATEST}" /restore/dump.rdb
+
+    FILE_SIZE=$(du -sh /restore/dump.rdb | cut -f1)
+    echo "    Downloaded: ${FILE_SIZE}"
+
+    # Step 3: Start temporary redis with the backup data
+    echo ">>> Starting restore test instance..."
+    mkdir -p /restore/data
+    cp /restore/dump.rdb /restore/data/dump.rdb
+    redis-server \
+      --port 7379 \
+      --dir /restore/data \
+      --dbfilename dump.rdb \
+      --loadmodule /usr/lib/falkordb/falkordb.so \
+      --requirepass "${REDIS_PASSWORD}" \
+      --daemonize yes \
+      --logfile /restore/restore-test.log
+
+    # Wait for instance to start
+    sleep 3
+    MAX_WAIT=30
+    WAITED=0
+    until redis-cli -p 7379 -a "${REDIS_PASSWORD}" ping 2>/dev/null | grep -q PONG; do
+      WAITED=$((WAITED + 1))
+      if [ $WAITED -ge $MAX_WAIT ]; then
+        echo "ERROR: Restore test instance did not start"
+        cat /restore/restore-test.log
+        exit 1
+      fi
+      sleep 1
+    done
+
+    echo "    Restore instance started."
+
+    # Step 4: Verify data integrity
+    echo ">>> Running data integrity checks..."
+
+    # Check total keys
+    KEY_COUNT=$(redis-cli -p 7379 -a "${REDIS_PASSWORD}" DBSIZE)
+    echo "    Total keys: ${KEY_COUNT}"
+
+    # Check graph keys exist (FalkorDB stores graphs as keys)
+    GRAPHS=$(redis-cli -p 7379 -a "${REDIS_PASSWORD}" \
+      GRAPH.LIST 2>/dev/null || echo "none")
+    echo "    Graphs found: ${GRAPHS}"
+
+    # Run a basic graph query on each graph to verify graph engine loaded
+    for GRAPH in $GRAPHS; do
+      if [ "$GRAPH" != "none" ] && [ -n "$GRAPH" ]; then
+        RESULT=$(redis-cli -p 7379 -a "${REDIS_PASSWORD}" \
+          GRAPH.QUERY "$GRAPH" "MATCH (n) RETURN count(n) AS node_count" \
+          2>/dev/null | tail -2 | head -1 || echo "query_failed")
+        echo "    Graph '${GRAPH}': node_count=${RESULT}"
+      fi
+    done
+
+    # Step 5: Check memory usage of restored data
+    USED_MEMORY=$(redis-cli -p 7379 -a "${REDIS_PASSWORD}" \
+      info memory | grep "^used_memory_human:" | cut -d: -f2 | tr -d '\r\n ')
+    echo "    Restored data memory: ${USED_MEMORY}"
+
+    # Step 6: Shutdown test instance
+    echo ">>> Stopping restore test instance..."
+    redis-cli -p 7379 -a "${REDIS_PASSWORD}" SHUTDOWN NOSAVE 2>/dev/null || true
+
+    # Step 7: Report result
+    if [ "$KEY_COUNT" -gt 0 ]; then
+      echo "================================================================"
+      echo "Restore Test: PASSED"
+      echo "  Backup file : ${LATEST}"
+      echo "  Keys restored: ${KEY_COUNT}"
+      echo "  Graphs found : ${GRAPHS}"
+      echo "  Memory used : ${USED_MEMORY}"
+      echo "================================================================"
+
+      # Publish result to S3 for audit trail
+      cat > /restore/restore-test-result.json <<EOF
+      {
+        "test_date": "$(date -Iseconds)",
+        "backup_file": "${LATEST}",
+        "status": "PASSED",
+        "keys_restored": ${KEY_COUNT},
+        "graphs": "${GRAPHS}",
+        "memory_used": "${USED_MEMORY}"
+      }
+      EOF
+      aws s3 cp /restore/restore-test-result.json \
+        "s3://${S3_BUCKET}/${S3_PREFIX}/restore-tests/$(date +%Y%m%d-%H%M%S).json"
+    else
+      echo "================================================================"
+      echo "Restore Test: WARNING — 0 keys found in backup"
+      echo "  This may be expected for an empty instance."
+      echo "================================================================"
+      exit 1
+    fi
+
+  # ----------------------------------------------------------------
+  # List backups script — useful for ops team
+  # ----------------------------------------------------------------
+  list-backups.sh: |
+    #!/bin/sh
+    echo "================================================================"
+    echo "FalkorDB Backups in s3://${S3_BUCKET}/${S3_PREFIX}/"
+    echo "================================================================"
+
+    echo ""
+    echo "--- RDB Snapshots ---"
+    aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/" \
+      | grep "falkordb-rdb-" | sort -r | head -20
+
+    echo ""
+    echo "--- AOF Backups (last 10) ---"
+    aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/aof/" \
+      | grep "falkordb-aof-" | sort -r | head -10
+
+    echo ""
+    echo "--- Recent Restore Test Results ---"
+    aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/restore-tests/" \
+      | sort -r | head -5
+
+    echo "================================================================"
+
+  # ----------------------------------------------------------------
+  # Restore from specific backup
+  # Usage: restore-from-backup.sh <s3-path>
+  # ----------------------------------------------------------------
+  restore-from-backup.sh: |
+    #!/bin/sh
+    set -e
+
+    S3_PATH=${1:-""}
+    TARGET_HOST=${TARGET_FALKORDB_HOST:-"falkordb-primary.falkordb.svc.cluster.local"}
+    TARGET_PORT=${TARGET_FALKORDB_PORT:-"6379"}
+
+    if [ -z "$S3_PATH" ]; then
+      echo "Usage: restore-from-backup.sh s3://bucket/prefix/falkordb-rdb-YYYYMMDD-HHMMSS.rdb"
+      echo ""
+      echo "Available backups:"
+      aws s3 ls "s3://${S3_BUCKET}/${S3_PREFIX}/" | grep "falkordb-rdb-" | sort -r
+      exit 1
+    fi
+
+    echo "================================================================"
+    echo "FalkorDB RESTORE — $(date)"
+    echo "Source : ${S3_PATH}"
+    echo "Target : ${TARGET_HOST}:${TARGET_PORT}"
+    echo "================================================================"
+
+    echo "!!! WARNING: This will overwrite ALL data on ${TARGET_HOST} !!!"
+    echo "!!! Press Ctrl+C within 10 seconds to abort !!!"
+    sleep 10
+
+    # Download backup
+    echo ">>> Downloading backup..."
+    aws s3 cp "${S3_PATH}" /restore/dump.rdb
+    echo "    Downloaded: $(du -sh /restore/dump.rdb | cut -f1)"
+
+    # Flush target and restore via DEBUG RELOAD
+    # For production restore, prefer: stop redis, replace dump.rdb, restart
+    echo ">>> Flushing target instance..."
+    redis-cli -h "${TARGET_HOST}" -p "${TARGET_PORT}" \
+      -a "${REDIS_PASSWORD}" FLUSHALL ASYNC
+
+    echo ">>> Copying RDB to target pod volume..."
+    # This step requires the backup pod to mount the target's PVC
+    # See the restore Job spec below for volume mount setup
+    cp /restore/dump.rdb /target-data/dump.rdb
+
+    echo ">>> Triggering data reload..."
+    redis-cli -h "${TARGET_HOST}" -p "${TARGET_PORT}" \
+      -a "${REDIS_PASSWORD}" DEBUG RELOAD
+
+    # Verify
+    KEY_COUNT=$(redis-cli -h "${TARGET_HOST}" -p "${TARGET_PORT}" \
+      -a "${REDIS_PASSWORD}" DBSIZE)
+    GRAPHS=$(redis-cli -h "${TARGET_HOST}" -p "${TARGET_PORT}" \
+      -a "${REDIS_PASSWORD}" GRAPH.LIST 2>/dev/null || echo "none")
+
+    echo "================================================================"
+    echo "Restore COMPLETE"
+    echo "  Keys restored: ${KEY_COUNT}"
+    echo "  Graphs       : ${GRAPHS}"
+    echo "================================================================"
+
+---
+# ================================================================
+# Secret — AWS S3 credentials
+# For GCS: use Workload Identity. For Azure: use Managed Identity.
+# ================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: falkordb-backup-secret
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+type: Opaque
+data:
+  # echo -n "AKIAIOSFODNN7EXAMPLE" | base64
+  aws-access-key-id: REPLACE_WITH_BASE64_ACCESS_KEY
+  # echo -n "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" | base64
+  aws-secret-access-key: REPLACE_WITH_BASE64_SECRET_KEY
+  # echo -n "your-redis-password" | base64
+  redis-password: cmVwbGFjZV93aXRoX3N0cm9uZ19wYXNzd29yZA==
+
+---
+# ================================================================
+# ServiceAccount for backup jobs
+# ================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: falkordb-backup-sa
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+  # For IRSA (AWS IAM Roles for Service Accounts):
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/falkordb-backup-role
+    # GKE Workload Identity: iam.gke.io/gcp-service-account: backup-sa@PROJECT.iam.gserviceaccount.com
+
+---
+# ================================================================
+# PVC — staging volume for backup jobs
+# ================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: falkordb-backup-staging
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: falkordb-storage
+  resources:
+    requests:
+      storage: 20Gi      # should be >= your RDB file size
+
+---
+# ================================================================
+# CronJob — RDB Snapshot Backup (every 6 hours)
+# Runs against REPLICA to avoid impacting write throughput
+# ================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: falkordb-rdb-backup
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: rdb
+spec:
+  schedule: "0 */6 * * *"          # every 6 hours: 00:00, 06:00, 12:00, 18:00
+  concurrencyPolicy: Forbid         # never run two backups simultaneously
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  startingDeadlineSeconds: 300      # skip if cluster was down and job is >5min late
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800   # fail job if backup takes >30 min
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: falkordb
+            app.kubernetes.io/component: backup
+            backup-type: rdb
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: falkordb-backup-sa
+          securityContext:
+            runAsUser: 999
+            runAsNonRoot: true
+            fsGroup: 999
+          containers:
+            - name: backup
+              image: falkordb/falkordb:latest   # has redis-cli + aws-cli, or use custom image
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "/scripts/rdb-backup.sh"]
+              env:
+                # Target the REPLICA for zero impact on primary
+                - name: FALKORDB_HOST
+                  value: "falkordb-replica-0.falkordb-replica-headless.falkordb.svc.cluster.local"
+                - name: FALKORDB_PORT
+                  value: "6379"
+                - name: REDIS_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: redis-password
+                - name: S3_BUCKET
+                  value: "your-falkordb-backups-bucket"   # REPLACE
+                - name: S3_PREFIX
+                  value: "falkordb/production"
+                - name: AWS_DEFAULT_REGION
+                  value: "ap-south-1"                     # REPLACE with your region
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-access-key-id
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-secret-access-key
+                - name: RETENTION_DAYS
+                  value: "7"
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1"
+                  memory: "1Gi"
+              volumeMounts:
+                - name: backup-staging
+                  mountPath: /backup
+                # Mount replica's data volume READ-ONLY to copy RDB directly
+                - name: replica-data
+                  mountPath: /replica-data
+                  readOnly: true
+                - name: scripts
+                  mountPath: /scripts
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: false
+
+          volumes:
+            - name: backup-staging
+              persistentVolumeClaim:
+                claimName: falkordb-backup-staging
+            # Mount the replica-0 PVC directly (read-only)
+            # This gives direct file access without redis-cli overhead
+            - name: replica-data
+              persistentVolumeClaim:
+                claimName: data-falkordb-replica-0   # StatefulSet PVC naming convention
+                readOnly: true
+            - name: scripts
+              configMap:
+                name: falkordb-backup-scripts
+                defaultMode: 0755
+
+---
+# ================================================================
+# CronJob — AOF Backup (every 1 hour)
+# ================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: falkordb-aof-backup
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: aof
+spec:
+  schedule: "15 * * * *"           # every hour at :15 (offset from RDB to spread load)
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  startingDeadlineSeconds: 300
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: falkordb
+            app.kubernetes.io/component: backup
+            backup-type: aof
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: falkordb-backup-sa
+          securityContext:
+            runAsUser: 999
+            runAsNonRoot: true
+            fsGroup: 999
+          containers:
+            - name: backup
+              image: falkordb/falkordb:latest
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "/scripts/aof-backup.sh"]
+              env:
+                - name: FALKORDB_HOST
+                  value: "falkordb-replica-0.falkordb-replica-headless.falkordb.svc.cluster.local"
+                - name: FALKORDB_PORT
+                  value: "6379"
+                - name: REDIS_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: redis-password
+                - name: S3_BUCKET
+                  value: "your-falkordb-backups-bucket"   # REPLACE
+                - name: S3_PREFIX
+                  value: "falkordb/production"
+                - name: AWS_DEFAULT_REGION
+                  value: "ap-south-1"                     # REPLACE
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-access-key-id
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-secret-access-key
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1"
+                  memory: "1Gi"
+              volumeMounts:
+                - name: backup-staging
+                  mountPath: /backup
+                - name: replica-data
+                  mountPath: /replica-data
+                  readOnly: true
+                - name: scripts
+                  mountPath: /scripts
+              securityContext:
+                allowPrivilegeEscalation: false
+
+          volumes:
+            - name: backup-staging
+              persistentVolumeClaim:
+                claimName: falkordb-backup-staging
+            - name: replica-data
+              persistentVolumeClaim:
+                claimName: data-falkordb-replica-0
+                readOnly: true
+            - name: scripts
+              configMap:
+                name: falkordb-backup-scripts
+                defaultMode: 0755
+
+---
+# ================================================================
+# CronJob — Daily Restore Verification Test
+# Downloads latest backup, restores to temp instance, runs queries
+# CRITICAL for production: proves backups are actually restorable
+# ================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: falkordb-restore-test
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: restore-test
+spec:
+  schedule: "0 3 * * *"            # daily at 3am (low traffic window)
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: falkordb
+            app.kubernetes.io/component: restore-test
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: falkordb-backup-sa
+          securityContext:
+            runAsUser: 999
+            runAsNonRoot: true
+            fsGroup: 999
+          containers:
+            - name: restore-test
+              image: falkordb/falkordb:latest
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "/scripts/restore-test.sh"]
+              env:
+                - name: REDIS_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: redis-password
+                - name: S3_BUCKET
+                  value: "your-falkordb-backups-bucket"   # REPLACE
+                - name: S3_PREFIX
+                  value: "falkordb/production"
+                - name: AWS_DEFAULT_REGION
+                  value: "ap-south-1"                     # REPLACE
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-access-key-id
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: falkordb-backup-secret
+                      key: aws-secret-access-key
+              resources:
+                requests:
+                  cpu: "500m"
+                  memory: "2Gi"
+                limits:
+                  cpu: "2"
+                  memory: "4Gi"
+              volumeMounts:
+                - name: restore-staging
+                  mountPath: /restore
+                - name: scripts
+                  mountPath: /scripts
+              securityContext:
+                allowPrivilegeEscalation: false
+
+          volumes:
+            - name: restore-staging
+              emptyDir:
+                sizeLimit: 20Gi
+            - name: scripts
+              configMap:
+                name: falkordb-backup-scripts
+                defaultMode: 0755
+
+---
+# ================================================================
+# Job — Manual On-Demand Backup
+# kubectl apply -f falkordb-backup.yaml (just this section)
+# or: kubectl create job --from=cronjob/falkordb-rdb-backup manual-backup-$(date +%s) -n falkordb
+# ================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: falkordb-manual-backup
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: manual
+  annotations:
+    # Delete this job after reviewing logs:
+    # kubectl delete job falkordb-manual-backup -n falkordb
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: falkordb
+        app.kubernetes.io/component: backup
+    spec:
+      restartPolicy: Never
+      serviceAccountName: falkordb-backup-sa
+      securityContext:
+        runAsUser: 999
+        runAsNonRoot: true
+        fsGroup: 999
+      containers:
+        - name: backup
+          image: falkordb/falkordb:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/rdb-backup.sh"]
+          env:
+            - name: FALKORDB_HOST
+              value: "falkordb-replica-0.falkordb-replica-headless.falkordb.svc.cluster.local"
+            - name: FALKORDB_PORT
+              value: "6379"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-backup-secret
+                  key: redis-password
+            - name: S3_BUCKET
+              value: "your-falkordb-backups-bucket"       # REPLACE
+            - name: S3_PREFIX
+              value: "falkordb/production"
+            - name: AWS_DEFAULT_REGION
+              value: "ap-south-1"                         # REPLACE
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-backup-secret
+                  key: aws-access-key-id
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: falkordb-backup-secret
+                  key: aws-secret-access-key
+            - name: RETENTION_DAYS
+              value: "7"
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: backup-staging
+              mountPath: /backup
+            - name: replica-data
+              mountPath: /replica-data
+              readOnly: true
+            - name: scripts
+              mountPath: /scripts
+          securityContext:
+            allowPrivilegeEscalation: false
+
+      volumes:
+        - name: backup-staging
+          persistentVolumeClaim:
+            claimName: falkordb-backup-staging
+        - name: replica-data
+          persistentVolumeClaim:
+            claimName: data-falkordb-replica-0
+            readOnly: true
+        - name: scripts
+          configMap:
+            name: falkordb-backup-scripts
+            defaultMode: 0755
+
+---
+# ================================================================
+# VolumeSnapshot — CSI disk-level snapshot (instant, consistent)
+# Requires: CSI driver with snapshot support + VolumeSnapshotClass
+# Much faster than RDB for large datasets (TB-scale)
+# ================================================================
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: falkordb-snapshot-class
+  labels:
+    app.kubernetes.io/name: falkordb
+driver: ebs.csi.aws.com                    # GKE: pd.csi.storage.gke.io | AKS: disk.csi.azure.com
+deletionPolicy: Retain
+parameters:
+  tagSpecification_1: "Name=falkordb-backup-{{.VolumeSnapshotNamespace}}-{{.VolumeSnapshotName}}"
+
+---
+# Take a snapshot of replica-0's data volume
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: falkordb-replica-snapshot
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: volume-snapshot
+spec:
+  volumeSnapshotClassName: falkordb-snapshot-class
+  source:
+    persistentVolumeClaimName: data-falkordb-replica-0
+
+---
+# ================================================================
+# CronJob — Automated VolumeSnapshot (daily)
+# Uses kubectl to create VolumeSnapshot objects on schedule
+# ================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: falkordb-volume-snapshot
+  namespace: falkordb
+  labels:
+    app.kubernetes.io/name: falkordb
+    app.kubernetes.io/component: backup
+    backup-type: volume-snapshot
+spec:
+  schedule: "0 1 * * *"            # daily at 1am
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: falkordb-snapshot-sa
+          containers:
+            - name: snapshot
+              image: bitnami/kubectl:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+                  SNAP_NAME="falkordb-replica-snap-${TIMESTAMP}"
+
+                  echo "Creating VolumeSnapshot: ${SNAP_NAME}"
+                  cat <<EOF | kubectl apply -f -
+                  apiVersion: snapshot.storage.k8s.io/v1
+                  kind: VolumeSnapshot
+                  metadata:
+                    name: ${SNAP_NAME}
+                    namespace: falkordb
+                    labels:
+                      app.kubernetes.io/name: falkordb
+                      backup-type: volume-snapshot
+                      created-by: cronjob
+                  spec:
+                    volumeSnapshotClassName: falkordb-snapshot-class
+                    source:
+                      persistentVolumeClaimName: data-falkordb-replica-0
+                  EOF
+
+                  echo "Snapshot submitted: ${SNAP_NAME}"
+
+                  # Delete snapshots older than 7 days
+                  echo "Pruning old snapshots..."
+                  kubectl get volumesnapshot -n falkordb \
+                    -l backup-type=volume-snapshot \
+                    --sort-by=.metadata.creationTimestamp \
+                    -o name \
+                    | head -n -7 \
+                    | xargs -r kubectl delete -n falkordb
+              resources:
+                requests:
+                  cpu: "50m"
+                  memory: "64Mi"
+                limits:
+                  cpu: "200m"
+                  memory: "128Mi"
+
+---
+# RBAC for snapshot job
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: falkordb-snapshot-sa
+  namespace: falkordb
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: falkordb-snapshot-role
+  namespace: falkordb
+rules:
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: falkordb-snapshot-rolebinding
+  namespace: falkordb
+subjects:
+  - kind: ServiceAccount
+    name: falkordb-snapshot-sa
+    namespace: falkordb
+roleRef:
+  kind: Role
+  apiGroup: rbac.authorization.k8s.io
+  name: falkordb-snapshot-role
+
+---
+# ================================================================
+# PrometheusRule — Backup failure alerting
+# ================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: falkordb-backup-alerts
+  namespace: falkordb
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: falkordb.backup
+      rules:
+        - alert: FalkorDBBackupJobFailed
+          expr: |
+            kube_job_status_failed{namespace="falkordb",job_name=~"falkordb-(rdb|aof)-backup.*"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "FalkorDB backup job FAILED: {{ $labels.job_name }}"
+            description: "Backup job has failed. Data is at risk. Check: kubectl logs -n falkordb job/{{ $labels.job_name }}"
+
+        - alert: FalkorDBBackupMissing
+          # Alert if no successful backup job in last 8 hours
+          expr: |
+            time() - max(kube_job_status_completion_time{
+              namespace="falkordb",
+              job_name=~"falkordb-rdb-backup.*"
+            }) > 28800
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "FalkorDB RDB backup not completed in 8 hours"
+
+        - alert: FalkorDBRestoreTestFailed
+          expr: |
+            kube_job_status_failed{namespace="falkordb",job_name=~"falkordb-restore-test.*"} > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "FalkorDB daily restore test FAILED"
+            description: "Backups may not be restorable. Investigate immediately."
+
+---
+# ================================================================
+# QUICK REFERENCE
+# ================================================================
+#
+# APPLY:
+#   kubectl apply -f falkordb-backup.yaml
+#
+# TRIGGER MANUAL BACKUP NOW:
+#   kubectl create job --from=cronjob/falkordb-rdb-backup \
+#     manual-$(date +%s) -n falkordb
+#
+# WATCH BACKUP PROGRESS:
+#   kubectl logs -f -n falkordb \
+#     $(kubectl get pod -n falkordb -l backup-type=rdb \
+#       --sort-by=.metadata.creationTimestamp -o name | tail -1)
+#
+# LIST ALL BACKUPS IN S3:
+#   kubectl create job --from=cronjob/falkordb-rdb-backup \
+#     list-backups -n falkordb
+#   # Then override command to list-backups.sh
+#
+# CHECK LAST BACKUP STATUS:
+#   kubectl get jobs -n falkordb | grep backup
+#
+# RESTORE FROM SPECIFIC BACKUP:
+#   kubectl exec -it <backup-pod> -n falkordb -- \
+#     /bin/sh /scripts/restore-from-backup.sh \
+#     s3://your-bucket/falkordb/production/falkordb-rdb-20260312-060000.rdb
+#
+# VIEW VOLUME SNAPSHOTS:
+#   kubectl get volumesnapshot -n falkordb
+#
+# RESTORE VOLUME FROM SNAPSHOT:
+#   kubectl patch pvc data-falkordb-replica-0 ... (restore via CSI)
+#   Or create new PVC from snapshot:
+#     dataSource:
+#       name: falkordb-replica-snap-20260312-010000
+#       kind: VolumeSnapshot
+#       apiGroup: snapshot.storage.k8s.io
+#
+# GCS INSTEAD OF S3:
+#   Replace aws s3 cp with: gsutil cp
+#   Replace AWS_* env vars with: GOOGLE_APPLICATION_CREDENTIALS
+#   Use Workload Identity instead of key-based auth
+#
+# AZURE BLOB INSTEAD OF S3:
+#   Replace aws s3 cp with: az storage blob upload
+#   Use Managed Identity for auth (no secret needed)
+# ================================================================
